@@ -52,7 +52,7 @@ jobs:
           }
           if (-not $manifest) { throw "Gagal mengambil manifest cuDSS dari server NVIDIA." }
 
-          $winEntry = $manifest.cudss."windows-x86_64"
+          $winEntry = $manifest.libcudss."windows-x86_64"
           $relPath = $winEntry.cuda12.relative_path
           if (-not $relPath) {
             $firstCudaKey = ($winEntry.PSObject.Properties | Where-Object { $_.Name -like "cuda*" } | Select-Object -First 1).Name
