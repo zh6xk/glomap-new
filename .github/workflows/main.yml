@@ -41,9 +41,11 @@ jobs:
           "$cudaPath\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
           New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\cudss_tmp" | Out-Null
-          $cudssUrl = "https://developer.download.nvidia.com/compute/cudss/redist/cudss/windows-x86_64/cudss-windows-x86_64-0.5.0.16_cuda12-archive.zip"
+          $manifest = Invoke-RestMethod -Uri "https://developer.download.nvidia.com/compute/cudss/redist/redistrib_0.5.0.json"
+          $relPath = $manifest.cudss."windows-x86_64".cuda12.relative_path
+          $cudssUrl = "https://developer.download.nvidia.com/compute/cudss/redist/$relPath"
           $zipPath = "$env:BUILD_ROOT\cudss_tmp\cudss.zip"
-          Write-Host "Mengunduh NVIDIA cuDSS 0.5.0 (Terbaru)..."
+          Write-Host "Mengunduh NVIDIA cuDSS dari $cudssUrl..."
           Invoke-WebRequest -Uri $cudssUrl -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath "$env:BUILD_ROOT\cudss_tmp\extracted" -Force
           $extractedDir = Get-ChildItem "$env:BUILD_ROOT\cudss_tmp\extracted" | Select-Object -First 1
