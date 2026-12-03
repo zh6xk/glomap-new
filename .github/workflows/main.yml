@@ -1,10 +1,10 @@
-name: Build GLOMAP & COLMAP Windows (CUDA + cuDSS)
+name: Build GLOMAP & COLMAP Windows (Latest CUDA + cuDSS)
 
 on:
   workflow_dispatch:
     inputs:
       cuda_architectures:
-        description: 'Arsitektur GPU NVIDIA (75=RTX20/GTX16, 86=RTX30, 89=RTX40)'
+        description: 'Arsitektur GPU NVIDIA (75=RTX20/GTX16, 86=RTX30, 89=RTX40, 120=RTX50)'
         required: true
         default: '75;86;89'
         type: string
@@ -25,36 +25,42 @@ jobs:
         with:
           arch: x64
 
-      - name: Install CUDA Toolkit 12.6
-        uses: Jimver/cuda-toolkit@v0.2.17
-        id: cuda-toolkit
-        with:
-          cuda: '12.6.2'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cusolver", "cusolver_dev", "cusparse", "cusparse_dev"]'
-
-      - name: Download & Install NVIDIA cuDSS (Windows x64)
+      - name: Install Latest CUDA Toolkit 12.8 & NVIDIA cuDSS
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.8.1/local_installers/cuda_12.8.1_572.61_windows.exe"
+          $installer = "$env:TEMP\cuda_12.8.1.exe"
+          Write-Host "Mengunduh CUDA Toolkit 12.8.1 (Terbaru)..."
+          Invoke-WebRequest -Uri $cudaUrl -OutFile $installer
+          Write-Host "Menginstal komponen CUDA Compiler & Libraries..."
+          Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_dev_12.8 curand_dev_12.8 cusolver_dev_12.8 cusparse_dev_12.8" -Wait
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cudaPath\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
           New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\cudss_tmp" | Out-Null
-          $cudssUrl = "https://developer.download.nvidia.com/compute/cudss/redist/cudss/windows-x86_64/cudss-windows-x86_64-0.4.0.2_cuda12-archive.zip"
+          $cudssUrl = "https://developer.download.nvidia.com/compute/cudss/redist/cudss/windows-x86_64/cudss-windows-x86_64-0.5.0.16_cuda12-archive.zip"
           $zipPath = "$env:BUILD_ROOT\cudss_tmp\cudss.zip"
-          Write-Host "Mengunduh NVIDIA cuDSS..."
+          Write-Host "Mengunduh NVIDIA cuDSS 0.5.0 (Terbaru)..."
           Invoke-WebRequest -Uri $cudssUrl -OutFile $zipPath
           Expand-Archive -Path $zipPath -DestinationPath "$env:BUILD_ROOT\cudss_tmp\extracted" -Force
           $extractedDir = Get-ChildItem "$env:BUILD_ROOT\cudss_tmp\extracted" | Select-Object -First 1
 
-          $cudaPath = $env:CUDA_PATH
           Write-Host "Menyalin file cuDSS ke $cudaPath..."
           Copy-Item -Path "$($extractedDir.FullName)\include\*" -Destination "$cudaPath\include\" -Recurse -Force
           Copy-Item -Path "$($extractedDir.FullName)\lib\*" -Destination "$cudaPath\lib\x64\" -Recurse -Force
           Copy-Item -Path "$($extractedDir.FullName)\bin\*" -Destination "$cudaPath\bin\" -Recurse -Force
 
-      - name: Install C++ Dependencies via vcpkg
+      - name: Update vcpkg & Install Latest C++ Dependencies
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & "$env:VCPKG_ROOT\vcpkg.exe" install `
+          cd $env:VCPKG_ROOT
+          git pull
+          .\bootstrap-vcpkg.bat -disableMetrics
+          .\vcpkg.exe install `
             eigen3:x64-windows `
             glog:x64-windows `
             gflags:x64-windows `
@@ -74,7 +80,7 @@ jobs:
             cgal:x64-windows `
             --clean-after-build
 
-      - name: Clone & Build Ceres Solver (CUDA + cuDSS Enabled)
+      - name: Clone & Build Latest Ceres Solver (CUDA + cuDSS Enabled)
         shell: cmd
         run: |
           mkdir %BUILD_ROOT%\src
@@ -94,7 +100,7 @@ jobs:
           ninja
           ninja install
 
-      - name: Clone & Build COLMAP (CUDA Enabled, No GUI)
+      - name: Clone & Build Latest COLMAP (CUDA Enabled, No GUI)
         shell: cmd
         run: |
           cd /d %BUILD_ROOT%\src
@@ -112,7 +118,7 @@ jobs:
           ninja
           ninja install
 
-      - name: Clone & Build GLOMAP (Full CUDA + cuDSS)
+      - name: Clone & Build Latest GLOMAP (Full CUDA + cuDSS)
         shell: cmd
         run: |
           cd /d %BUILD_ROOT%\src
@@ -134,16 +140,13 @@ jobs:
           $outDir = "$env:BUILD_ROOT\release_bundle"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-          # Salin colmap.exe, glomap.exe, dan DLL hasil install
           Copy-Item -Path "$env:INSTALL_DIR\bin\*" -Destination $outDir -Recurse -Force
 
-          # Salin DLL dependensi dari vcpkg
           $vcpkgBin = "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll"
           if (Test-Path $vcpkgBin) {
             Copy-Item -Path $vcpkgBin -Destination $outDir -Force
           }
 
-          # Salin DLL CUDA & cuDSS agar langsung jalan di laptop tanpa install CUDA Toolkit penuh
           $cudaBin = "$env:CUDA_PATH\bin"
           $cudaPatterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll", "cusparse64_*.dll", "curand64_*.dll", "cudss64_*.dll", "nvJitLink_*.dll")
           foreach ($pat in $cudaPatterns) {
@@ -156,6 +159,6 @@ jobs:
       - name: Upload Windows Binary Artifact (.zip)
         uses: actions/upload-artifact@v4
         with:
-          name: GLOMAP-COLMAP-Windows-CUDA-cuDSS
+          name: GLOMAP-COLMAP-Windows-Latest-CUDA-cuDSS
           path: D:\glomap_win_build\release_bundle\*
           retention-days: 30
