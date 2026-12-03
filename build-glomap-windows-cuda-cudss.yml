@@ -1,0 +1,161 @@
+name: Build GLOMAP & COLMAP Windows (CUDA + cuDSS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: 'Arsitektur GPU NVIDIA (75=RTX20/GTX16, 86=RTX30, 89=RTX40)'
+        required: true
+        default: '75;86;89'
+        type: string
+
+env:
+  VCPKG_ROOT: C:\vcpkg
+  INSTALL_DIR: D:\glomap_win_build\install
+  BUILD_ROOT: D:\glomap_win_build
+
+jobs:
+  build-windows-cuda:
+    runs-on: windows-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Setup MSVC Developer Command Prompt (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA Toolkit 12.6
+        uses: Jimver/cuda-toolkit@v0.2.17
+        id: cuda-toolkit
+        with:
+          cuda: '12.6.3'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cusolver", "cusolver_dev", "cusparse", "cusparse_dev"]'
+
+      - name: Download & Install NVIDIA cuDSS (Windows x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\cudss_tmp" | Out-Null
+          $cudssUrl = "https://developer.download.nvidia.com/compute/cudss/redist/cudss/windows-x86_64/cudss-windows-x86_64-0.4.0.2_cuda12-archive.zip"
+          $zipPath = "$env:BUILD_ROOT\cudss_tmp\cudss.zip"
+          Write-Host "Mengunduh NVIDIA cuDSS..."
+          Invoke-WebRequest -Uri $cudssUrl -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath "$env:BUILD_ROOT\cudss_tmp\extracted" -Force
+          $extractedDir = Get-ChildItem "$env:BUILD_ROOT\cudss_tmp\extracted" | Select-Object -First 1
+
+          $cudaPath = $env:CUDA_PATH
+          Write-Host "Menyalin file cuDSS ke $cudaPath..."
+          Copy-Item -Path "$($extractedDir.FullName)\include\*" -Destination "$cudaPath\include\" -Recurse -Force
+          Copy-Item -Path "$($extractedDir.FullName)\lib\*" -Destination "$cudaPath\lib\x64\" -Recurse -Force
+          Copy-Item -Path "$($extractedDir.FullName)\bin\*" -Destination "$cudaPath\bin\" -Recurse -Force
+
+      - name: Install C++ Dependencies via vcpkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "$env:VCPKG_ROOT\vcpkg.exe" install `
+            eigen3:x64-windows `
+            glog:x64-windows `
+            gflags:x64-windows `
+            suitesparse:x64-windows `
+            openblas:x64-windows `
+            lapack:x64-windows `
+            boost-filesystem:x64-windows `
+            boost-program-options:x64-windows `
+            boost-graph:x64-windows `
+            boost-system:x64-windows `
+            boost-heap:x64-windows `
+            flann:x64-windows `
+            freeimage:x64-windows `
+            metis:x64-windows `
+            sqlite3:x64-windows `
+            glew:x64-windows `
+            cgal:x64-windows `
+            --clean-after-build
+
+      - name: Clone & Build Ceres Solver (CUDA + cuDSS Enabled)
+        shell: cmd
+        run: |
+          mkdir %BUILD_ROOT%\src
+          cd /d %BUILD_ROOT%\src
+          git clone --depth 1 https://ceres-solver.googlesource.com/ceres-solver
+          mkdir ceres-solver\build && cd ceres-solver\build
+          cmake .. -GNinja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_INSTALL_PREFIX=%INSTALL_DIR% ^
+            -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake ^
+            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_architectures }}" ^
+            -DUSE_CUDA=ON ^
+            -DUSE_CUDSS=ON ^
+            -DBUILD_SHARED_LIBS=ON ^
+            -DBUILD_TESTING=OFF ^
+            -DBUILD_EXAMPLES=OFF
+          ninja
+          ninja install
+
+      - name: Clone & Build COLMAP (CUDA Enabled, No GUI)
+        shell: cmd
+        run: |
+          cd /d %BUILD_ROOT%\src
+          git clone --depth 1 https://github.com/colmap/colmap.git
+          mkdir colmap\build && cd colmap\build
+          cmake .. -GNinja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_INSTALL_PREFIX=%INSTALL_DIR% ^
+            -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake ^
+            -DCMAKE_PREFIX_PATH=%INSTALL_DIR% ^
+            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_architectures }}" ^
+            -DCUDA_ENABLED=ON ^
+            -DGUI_ENABLED=OFF ^
+            -DTESTS_ENABLED=OFF
+          ninja
+          ninja install
+
+      - name: Clone & Build GLOMAP (Full CUDA + cuDSS)
+        shell: cmd
+        run: |
+          cd /d %BUILD_ROOT%\src
+          git clone --depth 1 https://github.com/colmap/glomap.git
+          mkdir glomap\build && cd glomap\build
+          cmake .. -GNinja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DCMAKE_INSTALL_PREFIX=%INSTALL_DIR% ^
+            -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake ^
+            -DCMAKE_PREFIX_PATH=%INSTALL_DIR% ^
+            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_architectures }}"
+          ninja
+          ninja install
+
+      - name: Bundle Executable & All Required DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = "$env:BUILD_ROOT\release_bundle"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # Salin colmap.exe, glomap.exe, dan DLL hasil install
+          Copy-Item -Path "$env:INSTALL_DIR\bin\*" -Destination $outDir -Recurse -Force
+
+          # Salin DLL dependensi dari vcpkg
+          $vcpkgBin = "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll"
+          if (Test-Path $vcpkgBin) {
+            Copy-Item -Path $vcpkgBin -Destination $outDir -Force
+          }
+
+          # Salin DLL CUDA & cuDSS agar langsung jalan di laptop tanpa install CUDA Toolkit penuh
+          $cudaBin = "$env:CUDA_PATH\bin"
+          $cudaPatterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll", "cusparse64_*.dll", "curand64_*.dll", "cudss64_*.dll", "nvJitLink_*.dll")
+          foreach ($pat in $cudaPatterns) {
+            Get-ChildItem -Path $cudaBin -Filter $pat -ErrorAction SilentlyContinue | Copy-Item -Destination $outDir -Force
+          }
+
+          Write-Host "Isi folder release_bundle:"
+          Get-ChildItem $outDir | Select-Object Name, Length
+
+      - name: Upload Windows Binary Artifact (.zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: GLOMAP-COLMAP-Windows-CUDA-cuDSS
+          path: D:\glomap_win_build\release_bundle\*
+          retention-days: 30
