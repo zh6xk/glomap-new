@@ -19,7 +19,10 @@ on:
         type: string
 
 env:
-  VCPKG_ROOT: C:\vcpkg
+  # vcpkg di-pin ke commit tepat sebelum port "freeimage" di-deindex (14 Nov 2026).
+  # COLMAP mewajibkan FreeImage, sedangkan vcpkg master sekarang menolak port itu.
+  VCPKG_ROOT: D:\vcpkg
+  VCPKG_REF: e41a99907734e852e9f77a2e9254d44fc9f21eaf
   BUILD_ROOT: D:\glomap_win_build
   INSTALL_DIR: D:\glomap_win_build\install
   CUDSS_ROOT: D:\glomap_win_build\cudss
@@ -69,7 +72,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: D:\vcpkg-cache
-          key: vcpkg-x64-windows-${{ hashFiles('build-glomap-windows-cuda-cudss.yml') }}
+          key: vcpkg-x64-windows-${{ env.VCPKG_REF }}-${{ hashFiles('build-glomap-windows-cuda-cudss.yml') }}
           restore-keys: |
             vcpkg-x64-windows-
 
@@ -79,19 +82,36 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT", "D:\vcpkg-cache" | Out-Null
 
+          # Checkout vcpkg sendiri di commit yang di-pin. Runner image membawa
+          # C:\vcpkg di master, dan master sudah tidak punya port freeimage ->
+          # "error: freeimage does not exist" sebelum satu paket pun dibangun.
+          if (-not (Test-Path (Join-Path $env:VCPKG_ROOT ".git"))) {
+            New-Item -ItemType Directory -Force -Path $env:VCPKG_ROOT | Out-Null
+            git -C $env:VCPKG_ROOT init -q
+          }
+          git -C $env:VCPKG_ROOT remote get-url origin 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            git -C $env:VCPKG_ROOT remote add origin https://github.com/microsoft/vcpkg
+          }
+          git -C $env:VCPKG_ROOT fetch --depth 1 origin $env:VCPKG_REF
+          if ($LASTEXITCODE -ne 0) { throw "gagal fetch vcpkg $($env:VCPKG_REF)" }
+          git -C $env:VCPKG_ROOT checkout -q --force FETCH_HEAD
+          $head = (git -C $env:VCPKG_ROOT rev-parse HEAD).Trim()
+          if ($head -ne $env:VCPKG_REF) { throw "vcpkg HEAD $head, seharusnya $($env:VCPKG_REF)" }
+
           $vcpkg = Join-Path $env:VCPKG_ROOT "vcpkg.exe"
           if (-not (Test-Path $vcpkg)) {
-            git clone --depth 1 https://github.com/microsoft/vcpkg "$env:VCPKG_ROOT"
             & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw "bootstrap vcpkg gagal (exit $LASTEXITCODE)" }
           }
           & $vcpkg version
 
           # abseil tidak perlu di sini: Ceres dibangun dengan submodule
           # third_party/abseil-cpp miliknya sendiri (versi pasti cocok).
           $ports = @($env:VCPKG_PORTS -split '\s+' | Where-Object { $_ })
-          $args = @("install", "--triplet", "x64-windows", "--clean-after-build")
-          $args += $ports | ForEach-Object { "$($_):x64-windows" }
-          & $vcpkg @args
+          $installArgs = @("install", "--triplet", "x64-windows", "--clean-after-build")
+          $installArgs += @($ports | ForEach-Object { "$($_):x64-windows" })
+          & $vcpkg @installArgs
           if ($LASTEXITCODE -ne 0) { throw "vcpkg install gagal (exit $LASTEXITCODE)" }
 
       - name: Download & Install NVIDIA cuDSS ${{ env.CUDSS_VERSION }}
