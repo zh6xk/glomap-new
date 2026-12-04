@@ -1,186 +1,282 @@
-name: Build GLOMAP & COLMAP Windows (Latest CUDA + cuDSS)
+name: Build GLOMAP & COLMAP Windows (CUDA 12.8 + cuDSS 1.0)
+
+# GLOMAP hanya memakai GPU bila semua syarat ini terpenuhi:
+#   1. GLOMAP dikompilasi dengan CUDA (GLOMAP_CUDA_ENABLED, butuh CUDA_ENABLED=ON)
+#   2. Ceres dikompilasi dengan CUDA dan cuDSS (Ceres >= 2.3, tanpa CERES_NO_CUDA /
+#      CERES_NO_CUDSS -> GLOMAP memakai ceres::CUDA dan ceres::CUDA_SPARSE)
+#   3. Runtime: --BundleAdjustment.use_gpu 1 (default sudah 1) dan minimal
+#      min_num_images_gpu_solver gambar (default 50)
+# Karena itu Ceres di sini dibangun dari master (2.3.0), bukan tag 2.2.0, sebab
+# tag 2.2.0 belum punya dukungan cuDSS sama sekali.
 
 on:
   workflow_dispatch:
     inputs:
       cuda_architectures:
-        description: 'Arsitektur GPU NVIDIA (75=RTX20/GTX16, 86=RTX30, 89=RTX40, 120=RTX50)'
+        description: 'Arsitektur GPU NVIDIA, pisahkan dengan titik-koma (75=RTX20/GTX16, 86=RTX30, 89=RTX40, 120=RTX50 perlu CUDA 12.8+)'
         required: true
         default: '75;86;89'
         type: string
 
 env:
   VCPKG_ROOT: C:\vcpkg
-  INSTALL_DIR: D:\glomap_win_build\install
   BUILD_ROOT: D:\glomap_win_build
+  INSTALL_DIR: D:\glomap_win_build\install
+  CUDSS_ROOT: D:\glomap_win_build\cudss
+  VCPKG_BINARY_SOURCES: clear;filesystem,D:\vcpkg-cache,readwrite
+  VCPKG_DEFAULT_TRIPLET: x64-windows
+  VCPKG_PORTS: eigen3 glog gflags suitesparse openblas lapack metis sqlite3 glew freeimage boost-algorithm boost-graph boost-heap boost-program-options boost-property-map boost-property-tree boost-system
+  CUDA_VERSION: 12.8.1
+  CUDSS_VERSION: 1.0.0
+  CERES_REF: 0974f72de028f38e6f6a1578996c2bf8a87c69ac
+  GLOMAP_REF: 99806d0869f802fad218516a2e027793e7ca687d
+  CUDA_ARCHS: ${{ inputs.cuda_architectures }}
 
 jobs:
   build-windows-cuda:
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
 
     steps:
+      - name: Checkout (untuk key cache)
+        uses: actions/checkout@v4
+
       - name: Setup MSVC Developer Command Prompt (x64)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Install Latest CUDA Toolkit 12.8 & NVIDIA cuDSS
+      - name: Validasi input
+        shell: pwsh
+        run: |
+          if ($env:CUDA_ARCHS -notmatch '^[0-9]+(;[0-9]+)*$') {
+            throw "cuda_architectures tidak valid: '$env:CUDA_ARCHS'. Gunakan format seperti 75;86;89"
+          }
+          if ($env:CUDA_ARCHS -match '(^|;)120(;|$)' -and [version]$env:CUDA_VERSION -lt [version]'12.8') {
+            throw "Arsitektur 120 (RTX 50) membutuhkan CUDA >= 12.8"
+          }
+          Write-Host "Arsitektur CUDA: $env:CUDA_ARCHS"
+
+      - name: Install CUDA Toolkit ${{ env.CUDA_VERSION }}
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda-toolkit
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cusolver", "cusolver_dev", "cusparse", "cusparse_dev", "nvrtc", "nvrtc_dev", "visual_studio_integration"]'
+
+      - name: Restore cache biner vcpkg
+        uses: actions/cache@v4
+        with:
+          path: D:\vcpkg-cache
+          key: vcpkg-x64-windows-${{ hashFiles('.github/workflows/main.yml') }}
+          restore-keys: |
+            vcpkg-x64-windows-
+
+      - name: Install Dependensi C++ via vcpkg
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $cudaUrl = "https://developer.download.nvidia.com/compute/cuda/12.8.1/local_installers/cuda_12.8.1_572.61_windows.exe"
-          $installer = "$env:TEMP\cuda_12.8.1.exe"
-          Write-Host "Mengunduh CUDA Toolkit 12.8.1 (Terbaru)..."
-          Invoke-WebRequest -Uri $cudaUrl -OutFile $installer
-          Write-Host "Menginstal komponen CUDA Compiler & Libraries..."
-          Start-Process -FilePath $installer -ArgumentList "-s nvcc_12.8 cudart_12.8 cublas_dev_12.8 curand_dev_12.8 cusolver_dev_12.8 cusparse_dev_12.8" -Wait
-          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "$cudaPath\libnvvp" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT", "D:\vcpkg-cache" | Out-Null
 
-          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\cudss_tmp" | Out-Null
+          $vcpkg = Join-Path $env:VCPKG_ROOT "vcpkg.exe"
+          if (-not (Test-Path $vcpkg)) {
+            git clone --depth 1 https://github.com/microsoft/vcpkg "$env:VCPKG_ROOT"
+            & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          }
+          & $vcpkg version
+
+          # abseil tidak perlu di sini: Ceres dibangun dengan submodule
+          # third_party/abseil-cpp miliknya sendiri (versi pasti cocok).
+          $ports = @($env:VCPKG_PORTS -split '\s+' | Where-Object { $_ })
+          $args = @("install", "--triplet", "x64-windows", "--clean-after-build")
+          $args += $ports | ForEach-Object { "$($_):x64-windows" }
+          & $vcpkg @args
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg install gagal (exit $LASTEXITCODE)" }
+
+      - name: Download & Install NVIDIA cuDSS ${{ env.CUDSS_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
           $baseUrl = "https://developer.download.nvidia.com/compute/cudss/redist"
-          $manifest = $null
-          foreach ($ver in @("0.5.0", "0.4.0", "0.3.0")) {
-            try {
-              $manifest = Invoke-RestMethod -Uri "$baseUrl/redistrib_$ver.json"
-              Write-Host "Menggunakan manifest cuDSS versi $ver"
-              break
-            } catch {}
+          # Key manifest NVIDIA adalah "libcudss" (bukan "cudss").
+          $manifest = Invoke-RestMethod -Uri "$baseUrl/redistrib_$env:CUDSS_VERSION.json"
+          $relPath = $manifest.libcudss."windows-x86_64".cuda12.relative_path
+          if (-not $relPath) { throw "Arsip cuDSS Windows/cuda12 tidak ada di manifest $env:CUDSS_VERSION" }
+
+          $zipPath = "$env:BUILD_ROOT\cudss.zip"
+          Invoke-WebRequest -Uri "$baseUrl/$relPath" -OutFile $zipPath
+
+          if (Test-Path $env:CUDSS_ROOT) { Remove-Item -Recurse -Force $env:CUDSS_ROOT }
+          New-Item -ItemType Directory -Force -Path $env:CUDSS_ROOT | Out-Null
+          Expand-Archive -Path $zipPath -DestinationPath $env:CUDSS_ROOT -Force
+
+          # Ratakan satu level: zip berisi satu folder pembungkus.
+          $inner = Get-ChildItem $env:CUDSS_ROOT -Directory | Select-Object -First 1
+          Get-ChildItem $inner.FullName -Force | Move-Item -Destination $env:CUDSS_ROOT -Force
+          Remove-Item -Recurse -Force $inner.FullName
+
+          # cudss-config.cmake mencari include/lib/bin relatif terhadap dirinya sendiri,
+          # jadi struktur asli harus utuh dan prefix-nya dipakai sebagai cudss_DIR.
+          foreach ($f in @("include\cudss.h", "lib\cudss.lib", "lib\cmake\cudss\cudss-config.cmake", "bin\cudss64_1.dll")) {
+            if (-not (Test-Path (Join-Path $env:CUDSS_ROOT $f))) { throw "Instalasi cuDSS tidak lengkap: $f tidak ditemukan" }
           }
-          if (-not $manifest) { throw "Gagal mengambil manifest cuDSS dari server NVIDIA." }
+          "$env:CUDSS_ROOT\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "cuDSS siap di $env:CUDSS_ROOT"
 
-          $winEntry = $manifest.cudss."windows-x86_64"
-          $relPath = $winEntry.cuda12.relative_path
-          if (-not $relPath) {
-            $firstCudaKey = ($winEntry.PSObject.Properties | Where-Object { $_.Name -like "cuda*" } | Select-Object -First 1).Name
-            $relPath = $winEntry.$firstCudaKey.relative_path
-          }
-          if (-not $relPath) {
-            $relPath = $winEntry.relative_path
-          }
-          if (-not $relPath) { throw "Path arsip cuDSS Windows x64 tidak ditemukan di JSON manifest." }
-
-          $cudssUrl = "$baseUrl/$relPath"
-          $zipPath = "$env:BUILD_ROOT\cudss_tmp\cudss.zip"
-          Write-Host "Mengunduh NVIDIA cuDSS dari $cudssUrl..."
-          Invoke-WebRequest -Uri $cudssUrl -OutFile $zipPath
-          Expand-Archive -Path $zipPath -DestinationPath "$env:BUILD_ROOT\cudss_tmp\extracted" -Force
-          $extractedDir = Get-ChildItem "$env:BUILD_ROOT\cudss_tmp\extracted" | Select-Object -First 1
-
-          Write-Host "Menyalin file cuDSS ke $cudaPath..."
-          Copy-Item -Path "$($extractedDir.FullName)\include\*" -Destination "$cudaPath\include\" -Recurse -Force
-          Copy-Item -Path "$($extractedDir.FullName)\lib\*" -Destination "$cudaPath\lib\x64\" -Recurse -Force
-          Copy-Item -Path "$($extractedDir.FullName)\bin\*" -Destination "$cudaPath\bin\" -Recurse -Force
-
-      - name: Update vcpkg & Install Latest C++ Dependencies
+      - name: Build & Install Ceres Solver (CUDA + cuDSS)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cd $env:VCPKG_ROOT
-          git pull
-          .\bootstrap-vcpkg.bat -disableMetrics
-          .\vcpkg.exe install `
-            eigen3:x64-windows `
-            glog:x64-windows `
-            gflags:x64-windows `
-            suitesparse:x64-windows `
-            openblas:x64-windows `
-            lapack:x64-windows `
-            boost-filesystem:x64-windows `
-            boost-program-options:x64-windows `
-            boost-graph:x64-windows `
-            boost-system:x64-windows `
-            boost-heap:x64-windows `
-            flann:x64-windows `
-            freeimage:x64-windows `
-            metis:x64-windows `
-            sqlite3:x64-windows `
-            glew:x64-windows `
-            cgal:x64-windows `
-            --clean-after-build
+          $src = "$env:BUILD_ROOT\src"
+          New-Item -ItemType Directory -Force -Path $src | Out-Null
+          Set-Location $src
 
-      - name: Clone & Build Latest Ceres Solver (CUDA + cuDSS Enabled)
-        shell: cmd
+          if (-not (Test-Path "ceres-solver")) {
+            # Submodule (abseil, googletest) ikut diambil: versi abseil yang dipakai
+            # Ceres master dijamin cocok, dan config absl ikut ter-install.
+            git clone --recurse-submodules https://ceres-solver.googlesource.com/ceres-solver ceres-solver
+          }
+          Set-Location ceres-solver
+          git -c advice.detachedHead=false checkout -q $env:CERES_REF
+          git submodule update --init --recursive --depth 1
+
+          $build = Join-Path $src "ceres-solver\build"
+          cmake -S "$src\ceres-solver" -B $build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$env:INSTALL_DIR" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_MODE=OFF `
+            -DCMAKE_PREFIX_PATH="$env:INSTALL_DIR;$env:CUDSS_ROOT" `
+            -Dcudss_DIR="$env:CUDSS_ROOT\lib\cmake\cudss" `
+            -DCUDAToolkit_ROOT="$env:CUDA_PATH" `
+            -DWITH_CUDA=ON `
+            -DWITH_CUDSS=ON `
+            -DWITH_SUITESPARSE=ON `
+            -DWITH_LAPACK=ON `
+            -DBUILD_SHARED_LIBS=ON `
+            -DBUILD_TESTING=OFF `
+            -DBUILD_EXAMPLES=OFF `
+            -DBUILD_BENCHMARKS=OFF `
+            -DBUILD_DOCUMENTATION=OFF
+          if ($LASTEXITCODE -ne 0) { throw "Konfigurasi Ceres gagal" }
+
+          cmake --build $build --target install --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Build Ceres gagal" }
+
+      - name: Verifikasi Ceres benar-benar memakai CUDA + cuDSS
+        shell: pwsh
         run: |
-          mkdir %BUILD_ROOT%\src
-          cd /d %BUILD_ROOT%\src
-          git clone --depth 1 https://ceres-solver.googlesource.com/ceres-solver
-          mkdir ceres-solver\build && cd ceres-solver\build
-          cmake .. -GNinja ^
-            -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_INSTALL_PREFIX=%INSTALL_DIR% ^
-            -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake ^
-            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_architectures }}" ^
-            -DUSE_CUDA=ON ^
-            -DUSE_CUDSS=ON ^
-            -DBUILD_SHARED_LIBS=ON ^
-            -DBUILD_TESTING=OFF ^
-            -DBUILD_EXAMPLES=OFF
-          ninja
-          ninja install
+          $ErrorActionPreference = "Stop"
+          $ceresDll = Get-ChildItem "$env:INSTALL_DIR\bin\ceres*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ceresDll) { throw "ceres.dll tidak ditemukan di $env:INSTALL_DIR\bin" }
 
-      - name: Clone & Build Latest COLMAP (CUDA Enabled, No GUI)
-        shell: cmd
+          $deps = & dumpbin /nologo /dependents "$($ceresDll.FullName)"
+          $deps | Write-Host
+          if (-not ($deps -match "cudss64_")) { throw "Ceres TIDAK memakai cuDSS: cudss64_*.dll tidak ada di daftar dependensi" }
+          if (-not ($deps -match "(cublas64_|cudart64_)")) { throw "Ceres TIDAK memakai CUDA: cublas/cudart tidak ada di daftar dependensi" }
+          Write-Host "OK: Ceres memakai CUDA dan cuDSS."
+
+      - name: Build & Install GLOMAP (CUDA + COLMAP dari commit yang di-pin GLOMAP)
+        shell: pwsh
         run: |
-          cd /d %BUILD_ROOT%\src
-          git clone --depth 1 https://github.com/colmap/colmap.git
-          mkdir colmap\build && cd colmap\build
-          cmake .. -GNinja ^
-            -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_INSTALL_PREFIX=%INSTALL_DIR% ^
-            -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake ^
-            -DCMAKE_PREFIX_PATH=%INSTALL_DIR% ^
-            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_architectures }}" ^
-            -DCUDA_ENABLED=ON ^
-            -DGUI_ENABLED=OFF ^
-            -DTESTS_ENABLED=OFF
-          ninja
-          ninja install
+          $ErrorActionPreference = "Stop"
+          $src = "$env:BUILD_ROOT\src"
+          Set-Location $src
 
-      - name: Clone & Build Latest GLOMAP (Full CUDA + cuDSS)
-        shell: cmd
-        run: |
-          cd /d %BUILD_ROOT%\src
-          git clone --depth 1 https://github.com/colmap/glomap.git
-          mkdir glomap\build && cd glomap\build
-          cmake .. -GNinja ^
-            -DCMAKE_BUILD_TYPE=Release ^
-            -DCMAKE_INSTALL_PREFIX=%INSTALL_DIR% ^
-            -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake ^
-            -DCMAKE_PREFIX_PATH=%INSTALL_DIR% ^
-            -DCMAKE_CUDA_ARCHITECTURES="${{ inputs.cuda_architectures }}"
-          ninja
-          ninja install
+          if (-not (Test-Path "glomap")) {
+            git clone https://github.com/colmap/glomap.git glomap
+          }
+          Set-Location glomap
+          git -c advice.detachedHead=false checkout -q $env:GLOMAP_REF
 
-      - name: Bundle Executable & All Required DLLs
+          $build = Join-Path $src "glomap\build"
+          # FETCH_COLMAP=ON (default): COLMAP dibangun di dalam build tree GLOMAP pada
+          # commit yang di-pin GLOMAP sendiri, sehingga API pasti cocok.
+          # CGAL/DOWNLOAD dimatikan karena tidak dipakai GLOMAP dan hanya menambah dependensi.
+          cmake -S "$src\glomap" -B $build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$env:INSTALL_DIR" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_MANIFEST_MODE=OFF `
+            -DCMAKE_PREFIX_PATH="$env:INSTALL_DIR;$env:CUDSS_ROOT" `
+            -Dcudss_DIR="$env:CUDSS_ROOT\lib\cmake\cudss" `
+            -DCUDAToolkit_ROOT="$env:CUDA_PATH" `
+            -DCMAKE_CUDA_ARCHITECTURES="$env:CUDA_ARCHS" `
+            -DCUDA_ENABLED=ON `
+            -DFETCH_POSELIB=ON `
+            -DCGAL_ENABLED=OFF `
+            -DDOWNLOAD_ENABLED=OFF `
+            -DTESTS_ENABLED=OFF `
+            -DBUILD_SHARED_LIBS=ON
+          if ($LASTEXITCODE -ne 0) { throw "Konfigurasi GLOMAP gagal" }
+
+          cmake --build $build --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Build GLOMAP gagal" }
+          cmake --build $build --target install --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Install GLOMAP gagal" }
+
+          # colmap.exe ikut dibangun agar hasil build tetap berisi COLMAP CLI.
+          cmake --build $build --target colmap --parallel
+          if ($LASTEXITCODE -ne 0) { throw "Build colmap.exe gagal" }
+
+      - name: Bundle Executable & Semua DLL
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $outDir = "$env:BUILD_ROOT\release_bundle"
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           Copy-Item -Path "$env:INSTALL_DIR\bin\*" -Destination $outDir -Recurse -Force
 
-          $vcpkgBin = "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll"
-          if (Test-Path $vcpkgBin) {
-            Copy-Item -Path $vcpkgBin -Destination $outDir -Force
+          if (-not (Test-Path "$outDir\glomap.exe")) {
+            $glomapExe = Get-ChildItem -Path "$env:BUILD_ROOT\src\glomap\build" -Recurse -Filter "glomap.exe" |
+              Select-Object -First 1
+            if (-not $glomapExe) { throw "glomap.exe tidak ditemukan di install maupun build tree" }
+            Copy-Item $glomapExe.FullName -Destination $outDir -Force
           }
 
-          $cudaBin = "$env:CUDA_PATH\bin"
-          $cudaPatterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll", "cusparse64_*.dll", "curand64_*.dll", "cudss64_*.dll", "nvJitLink_*.dll")
+          $colmapExe = Get-ChildItem -Path "$env:BUILD_ROOT\src\glomap\build" -Recurse -Filter "colmap.exe" |
+            Select-Object -First 1
+          if (-not $colmapExe) { throw "colmap.exe tidak ditemukan di build tree GLOMAP" }
+          Copy-Item $colmapExe.FullName -Destination $outDir -Force
+
+          # DLL dari COLMAP/PoseLib/faiss yang dibangun di dalam build tree GLOMAP.
+          Get-ChildItem -Path "$env:BUILD_ROOT\src\glomap\build" -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item $_.FullName -Destination $outDir -Force }
+
+          $vcpkgBin = "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll"
+          if (Test-Path $vcpkgBin) { Copy-Item -Path $vcpkgBin -Destination $outDir -Force }
+
+          $cudaPatterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll",
+                            "cusparse64_*.dll", "curand64_*.dll", "nvJitLink_*.dll")
           foreach ($pat in $cudaPatterns) {
-            Get-ChildItem -Path $cudaBin -Filter $pat -ErrorAction SilentlyContinue | Copy-Item -Destination $outDir -Force
+            Get-ChildItem -Path "$env:CUDA_PATH\bin" -Filter $pat -ErrorAction SilentlyContinue |
+              Copy-Item -Destination $outDir -Force
           }
+          Copy-Item -Path "$env:CUDSS_ROOT\bin\*.dll" -Destination $outDir -Force
 
           Write-Host "Isi folder release_bundle:"
           Get-ChildItem $outDir | Select-Object Name, Length
 
+      - name: Smoke test (CUDA banner)
+        shell: pwsh
+        run: |
+          $outDir = "$env:BUILD_ROOT\release_bundle"
+          $env:PATH = "$outDir;$env:CUDA_PATH\bin;$env:CUDSS_ROOT\bin;$env:PATH"
+          $output = & "$outDir\glomap.exe" help 2>&1
+          $output | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "glomap.exe gagal dijalankan (exit $LASTEXITCODE)" }
+          if ($output -match "NOT compiled CUDA") { throw "glomap.exe tidak dikompilasi dengan CUDA" }
+          if (-not ($output -match "compiled with CUDA")) { throw "Banner CUDA GLOMAP tidak terdeteksi" }
+          Write-Host "OK: glomap.exe berjalan dan dikompilasi dengan CUDA."
+
       - name: Upload Windows Binary Artifact (.zip)
         uses: actions/upload-artifact@v4
         with:
-          name: GLOMAP-COLMAP-Windows-Latest-CUDA-cuDSS
+          name: GLOMAP-COLMAP-Windows-CUDA-cuDSS-latest
           path: D:\glomap_win_build\release_bundle\*
           retention-days: 30
