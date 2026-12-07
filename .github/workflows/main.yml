@@ -32,7 +32,9 @@ env:
   BUILD_ROOT: D:\glomap_win_build
   INSTALL_DIR: D:\glomap_win_build\install
   CUDSS_ROOT: D:\glomap_win_build\cudss
-  VCPKG_BINARY_SOURCES: clear;filesystem,D:\vcpkg-cache,readwrite
+  # Provider "files" (bukan "filesystem"): nama lain ditolak vcpkg dengan
+  # "unknown binary provider type".
+  VCPKG_BINARY_SOURCES: clear;files,D:\vcpkg-cache,readwrite
   VCPKG_DEFAULT_TRIPLET: x64-windows
   VCPKG_PORTS: eigen3 glog gflags suitesparse openblas lapack metis sqlite3 glew freeimage boost-algorithm boost-graph boost-heap boost-program-options boost-property-map boost-property-tree boost-system
   CUDA_VERSION: 12.8.1
