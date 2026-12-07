@@ -36,7 +36,10 @@ env:
   # "unknown binary provider type".
   VCPKG_BINARY_SOURCES: clear;files,D:\vcpkg-cache,readwrite
   VCPKG_DEFAULT_TRIPLET: x64-windows
-  VCPKG_PORTS: eigen3 glog gflags suitesparse openblas lapack metis sqlite3 glew freeimage boost-algorithm boost-graph boost-heap boost-program-options boost-property-map boost-property-tree boost-system
+  # suitesparse-spqr WAJIB dan tidak ikut metaport "suitesparse" (GPL, hanya
+  # lewat fitur [gpl]). Tanpa SPQR, Ceres dibangun tanpa SuiteSparse dan GLOMAP
+  # gagal di find_package(Ceres REQUIRED COMPONENTS SuiteSparse).
+  VCPKG_PORTS: eigen3 glog gflags suitesparse suitesparse-spqr openblas lapack metis sqlite3 glew freeimage boost-algorithm boost-graph boost-heap boost-program-options boost-property-map boost-property-tree boost-system
   CUDA_VERSION: 12.8.1
   CUDSS_VERSION: 1.0.0
   CERES_REF: 0974f72de028f38e6f6a1578996c2bf8a87c69ac
@@ -240,6 +243,16 @@ jobs:
           if (-not ($deps -match "cudss64_")) { throw "Ceres TIDAK memakai cuDSS: cudss64_*.dll tidak ada di daftar dependensi" }
           if (-not ($deps -match "(cublas64_|cudart64_)")) { throw "Ceres TIDAK memakai CUDA: cublas/cudart tidak ada di daftar dependensi" }
           Write-Host "OK: Ceres memakai CUDA dan cuDSS."
+
+          # GLOMAP mewajibkan komponen SuiteSparse. Ceres diam-diam mematikannya bila
+          # CHOLMOD/SPQR tidak ditemukan, jadi gagal di sini - bukan 1 jam kemudian.
+          $cfg = Get-ChildItem "$env:INSTALL_DIR\include" -Recurse -Filter "config.h" |
+            Where-Object { $_.FullName -match '\\ceres\\internal\\config\.h$' } | Select-Object -First 1
+          if (-not $cfg) { throw "ceres/internal/config.h tidak ditemukan di $env:INSTALL_DIR\include" }
+          if (Select-String -Path $cfg.FullName -Pattern '^\s*#define\s+CERES_NO_SUITESPARSE\b' -Quiet) {
+            throw "Ceres dibangun TANPA SuiteSparse (CERES_NO_SUITESPARSE) - GLOMAP akan gagal"
+          }
+          Write-Host "OK: Ceres memakai SuiteSparse."
 
       - name: Build & Install GLOMAP (CUDA + COLMAP dari commit yang di-pin GLOMAP)
         shell: pwsh
