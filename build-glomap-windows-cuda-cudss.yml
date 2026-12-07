@@ -77,6 +77,7 @@ jobs:
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cusolver", "cusolver_dev", "cusparse", "cusparse_dev", "nvrtc", "nvrtc_dev", "visual_studio_integration"]'
 
       - name: Restore cache biner vcpkg
+        id: cache-vcpkg
         uses: actions/cache@v4
         with:
           path: D:\vcpkg-cache
@@ -173,16 +174,29 @@ jobs:
           $ErrorActionPreference = "Stop"
           $src = "$env:BUILD_ROOT\src"
           New-Item -ItemType Directory -Force -Path $src | Out-Null
-          Set-Location $src
 
-          if (-not (Test-Path "ceres-solver")) {
-            # Submodule (abseil, googletest) ikut diambil: versi abseil yang dipakai
-            # Ceres master dijamin cocok, dan config absl ikut ter-install.
-            git clone --recurse-submodules https://ceres-solver.googlesource.com/ceres-solver ceres-solver
+          # Sisa disk sebelum clone: vcpkg + cuDSS sudah memakai sebagian besar
+          # D:, dan disk penuh di sini akan tampil sebagai kegagalan git.
+          Get-PSDrive -Name D, C | ForEach-Object {
+            Write-Host ("disk {0}: sisa {1:N1} GB dari {2:N1} GB" -f $_.Name, ($_.Free / 1GB), (($_.Used + $_.Free) / 1GB))
+          }
+
+          Set-Location $src
+          if (-not (Test-Path "ceres-solver\.git")) {
+            # Mirror resmi di GitHub (bukan googlesource.com): host yang sama dengan
+            # vcpkg, yang terbukti bisa diakses runner ini, dan commit yang di-pin
+            # ada di sana. Submodule (abseil, googletest) ikut diambil agar versi
+            # abseil yang dipakai Ceres master pasti cocok.
+            git clone --recurse-submodules https://github.com/ceres-solver/ceres-solver ceres-solver
+            if ($LASTEXITCODE -ne 0) { throw "git clone ceres-solver gagal (exit $LASTEXITCODE)" }
           }
           Set-Location ceres-solver
+          # $ErrorActionPreference tidak menghentikan skrip pada exit code program
+          # native, jadi tiap git diperiksa manual - supaya pesan errornya jelas.
           git -c advice.detachedHead=false checkout -q $env:CERES_REF
+          if ($LASTEXITCODE -ne 0) { throw "checkout Ceres $($env:CERES_REF) gagal (exit $LASTEXITCODE)" }
           git submodule update --init --recursive --depth 1
+          if ($LASTEXITCODE -ne 0) { throw "update submodule Ceres gagal (exit $LASTEXITCODE)" }
 
           $build = Join-Path $src "ceres-solver\build"
           cmake -S "$src\ceres-solver" -B $build -G Ninja `
@@ -323,3 +337,13 @@ jobs:
           name: GLOMAP-COLMAP-Windows-CUDA-cuDSS
           path: D:\glomap_win_build\release_bundle\*
           retention-days: 30
+
+      # Post-step actions/cache tidak menyimpan cache kalau job gagal, padahal
+      # justru itu yang membuat iterasi berikutnya tidak perlu membangun ulang
+      # 100+ port. Simpan eksplisit, dan lewati kalau cache-nya sudah persis ada.
+      - name: Simpan cache biner vcpkg (walau job gagal)
+        if: always() && steps.cache-vcpkg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: D:\vcpkg-cache
+          key: vcpkg-x64-windows-${{ env.VCPKG_REF }}-${{ hashFiles('build-glomap-windows-cuda-cudss.yml') }}
