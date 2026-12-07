@@ -21,7 +21,13 @@ on:
 env:
   # vcpkg di-pin ke commit tepat sebelum port "freeimage" di-deindex (14 Nov 2026).
   # COLMAP mewajibkan FreeImage, sedangkan vcpkg master sekarang menolak port itu.
-  VCPKG_ROOT: D:\vcpkg
+  #
+  # Sengaja BUKAN VCPKG_ROOT: ilammy/msvc-dev-cmd (vcvarsall) menulis VCPKG_ROOT ke
+  # $GITHUB_ENV dan menimpanya dengan vcpkg bawaan Visual Studio
+  # ("C:\Program Files\...\VC\vcpkg"). Distribusi VS itu read-only dan tanpa classic
+  # mode, sehingga `vcpkg install <port>` gagal dengan
+  # "This vcpkg distribution does not have a classic mode instance".
+  VCPKG_DIR: D:\vcpkg
   VCPKG_REF: e41a99907734e852e9f77a2e9254d44fc9f21eaf
   BUILD_ROOT: D:\glomap_win_build
   INSTALL_DIR: D:\glomap_win_build\install
@@ -82,34 +88,49 @@ jobs:
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT", "D:\vcpkg-cache" | Out-Null
 
+          # Pastikan yang dipakai benar-benar clone kita, bukan vcpkg bawaan VS.
+          if ($env:VCPKG_DIR -match '(?i)Program Files') {
+            throw "VCPKG_DIR menunjuk ke vcpkg bawaan Visual Studio: $env:VCPKG_DIR"
+          }
+
           # Checkout vcpkg sendiri di commit yang di-pin. Runner image membawa
           # C:\vcpkg di master, dan master sudah tidak punya port freeimage ->
           # "error: freeimage does not exist" sebelum satu paket pun dibangun.
-          if (-not (Test-Path (Join-Path $env:VCPKG_ROOT ".git"))) {
-            New-Item -ItemType Directory -Force -Path $env:VCPKG_ROOT | Out-Null
-            git -C $env:VCPKG_ROOT init -q
+          if (-not (Test-Path (Join-Path $env:VCPKG_DIR ".git"))) {
+            New-Item -ItemType Directory -Force -Path $env:VCPKG_DIR | Out-Null
+            git -C $env:VCPKG_DIR init -q
           }
-          git -C $env:VCPKG_ROOT remote get-url origin 2>$null | Out-Null
+          git -C $env:VCPKG_DIR remote get-url origin 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            git -C $env:VCPKG_ROOT remote add origin https://github.com/microsoft/vcpkg
+            git -C $env:VCPKG_DIR remote add origin https://github.com/microsoft/vcpkg
           }
-          git -C $env:VCPKG_ROOT fetch --depth 1 origin $env:VCPKG_REF
+          git -C $env:VCPKG_DIR fetch --depth 1 origin $env:VCPKG_REF
           if ($LASTEXITCODE -ne 0) { throw "gagal fetch vcpkg $($env:VCPKG_REF)" }
-          git -C $env:VCPKG_ROOT checkout -q --force FETCH_HEAD
-          $head = (git -C $env:VCPKG_ROOT rev-parse HEAD).Trim()
+          git -C $env:VCPKG_DIR checkout -q --force FETCH_HEAD
+          $head = (git -C $env:VCPKG_DIR rev-parse HEAD).Trim()
           if ($head -ne $env:VCPKG_REF) { throw "vcpkg HEAD $head, seharusnya $($env:VCPKG_REF)" }
 
-          $vcpkg = Join-Path $env:VCPKG_ROOT "vcpkg.exe"
-          if (-not (Test-Path $vcpkg)) {
-            & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
-            if ($LASTEXITCODE -ne 0) { throw "bootstrap vcpkg gagal (exit $LASTEXITCODE)" }
+          # Tanpa penanda .vcpkg-root, vcpkg menganggap tree ini bukan distribusi
+          # vcpkg lengkap dan menolak classic mode.
+          if (-not (Test-Path (Join-Path $env:VCPKG_DIR ".vcpkg-root"))) {
+            throw "checkout vcpkg tidak lengkap: .vcpkg-root tidak ada di $env:VCPKG_DIR"
           }
+
+          # vcpkg.exe yang sudah ada (mis. biner lain di image) dihapus lebih dulu,
+          # supaya bootstrap menghasilkan biner dari tree yang di-pin ini - bukan
+          # memakai vcpkg.exe manifest-only bawaan Visual Studio.
+          $vcpkg = Join-Path $env:VCPKG_DIR "vcpkg.exe"
+          if (Test-Path $vcpkg) { Remove-Item -Force $vcpkg }
+          & "$env:VCPKG_DIR\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "bootstrap vcpkg gagal (exit $LASTEXITCODE)" }
           & $vcpkg version
 
           # abseil tidak perlu di sini: Ceres dibangun dengan submodule
           # third_party/abseil-cpp miliknya sendiri (versi pasti cocok).
+          # --vcpkg-root eksplisit: jangan bergantung pada PATH/VCPKG_ROOT yang bisa
+          # menunjuk ke vcpkg bawaan Visual Studio.
           $ports = @($env:VCPKG_PORTS -split '\s+' | Where-Object { $_ })
-          $installArgs = @("install", "--triplet", "x64-windows", "--clean-after-build")
+          $installArgs = @("--vcpkg-root", $env:VCPKG_DIR, "install", "--triplet", "x64-windows", "--clean-after-build")
           $installArgs += @($ports | ForEach-Object { "$($_):x64-windows" })
           & $vcpkg @installArgs
           if ($LASTEXITCODE -ne 0) { throw "vcpkg install gagal (exit $LASTEXITCODE)" }
@@ -165,7 +186,7 @@ jobs:
           cmake -S "$src\ceres-solver" -B $build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_INSTALL_PREFIX="$env:INSTALL_DIR" `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_DIR\scripts\buildsystems\vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DVCPKG_MANIFEST_MODE=OFF `
             -DCMAKE_PREFIX_PATH="$env:INSTALL_DIR;$env:CUDSS_ROOT" `
@@ -218,7 +239,7 @@ jobs:
           cmake -S "$src\glomap" -B $build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_INSTALL_PREFIX="$env:INSTALL_DIR" `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_DIR\scripts\buildsystems\vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DVCPKG_MANIFEST_MODE=OFF `
             -DCMAKE_PREFIX_PATH="$env:INSTALL_DIR;$env:CUDSS_ROOT" `
@@ -268,7 +289,7 @@ jobs:
           Get-ChildItem -Path "$env:BUILD_ROOT\src\glomap\build" -Recurse -Filter "*.dll" -ErrorAction SilentlyContinue |
             ForEach-Object { Copy-Item $_.FullName -Destination $outDir -Force }
 
-          $vcpkgBin = "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll"
+          $vcpkgBin = "$env:VCPKG_DIR\installed\x64-windows\bin\*.dll"
           if (Test-Path $vcpkgBin) { Copy-Item -Path $vcpkgBin -Destination $outDir -Force }
 
           $cudaPatterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll",
