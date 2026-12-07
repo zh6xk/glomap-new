@@ -36,10 +36,12 @@ env:
   # "unknown binary provider type".
   VCPKG_BINARY_SOURCES: clear;files,D:\vcpkg-cache,readwrite
   VCPKG_DEFAULT_TRIPLET: x64-windows
-  # suitesparse-spqr WAJIB dan tidak ikut metaport "suitesparse" (GPL, hanya
-  # lewat fitur [gpl]). Tanpa SPQR, Ceres dibangun tanpa SuiteSparse dan GLOMAP
-  # gagal di find_package(Ceres REQUIRED COMPONENTS SuiteSparse).
-  VCPKG_PORTS: eigen3 glog gflags suitesparse suitesparse-spqr openblas lapack metis sqlite3 glew freeimage boost-algorithm boost-graph boost-heap boost-program-options boost-property-map boost-property-tree boost-system
+  # - suitesparse-spqr & suitesparse-cholmod[matrixops,...] WAJIB: metaport
+  #   "suitesparse" tidak mengaktifkan modul GPL (SPQR & CHOLMOD MatrixOps),
+  #   sehingga tanpa keduanya Ceres gagal menemukan SuiteSparse atau gagal
+  #   kompilasi di suitesparse.h ('cholmod_scale'/'cholmod_sdmult' not found).
+  # - boost-filesystem WAJIB: dipakai langsung oleh glomap/controllers/option_manager.cc.
+  VCPKG_PORTS: 'eigen3 glog gflags suitesparse suitesparse-cholmod[matrixops,modify,partition,supernodal] suitesparse-spqr openblas lapack metis sqlite3 glew freeimage boost-algorithm boost-filesystem boost-graph boost-heap boost-program-options boost-property-map boost-property-tree boost-system'
   CUDA_VERSION: 12.8.1
   CUDSS_VERSION: 1.0.0
   CERES_REF: 0974f72de028f38e6f6a1578996c2bf8a87c69ac
@@ -285,8 +287,10 @@ jobs:
             -DFETCH_POSELIB=ON `
             -DCGAL_ENABLED=OFF `
             -DDOWNLOAD_ENABLED=OFF `
+            -DGUI_ENABLED=OFF `
             -DTESTS_ENABLED=OFF `
-            -DBUILD_SHARED_LIBS=ON
+            -DFAISS_ENABLE_EXTRAS=OFF `
+            -DBUILD_SHARED_LIBS=OFF
           if ($LASTEXITCODE -ne 0) { throw "Konfigurasi GLOMAP gagal" }
 
           cmake --build $build --parallel
@@ -294,8 +298,10 @@ jobs:
           cmake --build $build --target install --parallel
           if ($LASTEXITCODE -ne 0) { throw "Install GLOMAP gagal" }
 
-          # colmap.exe ikut dibangun agar hasil build tetap berisi COLMAP CLI.
-          cmake --build $build --target colmap --parallel
+          # Target executable COLMAP CLI adalah "colmap_main" (OUTPUT_NAME "colmap"),
+          # sedangkan "colmap" hanyalah target INTERFACE library. Karena COLMAP
+          # di-fetch dengan EXCLUDE_FROM_ALL, target colmap_main harus dibangun eksplisit.
+          cmake --build $build --target colmap_main --parallel
           if ($LASTEXITCODE -ne 0) { throw "Build colmap.exe gagal" }
 
       - name: Bundle Executable & Semua DLL
@@ -349,6 +355,11 @@ jobs:
           if ($output -match "NOT compiled CUDA") { throw "glomap.exe tidak dikompilasi dengan CUDA" }
           if (-not ($output -match "compiled with CUDA")) { throw "Banner CUDA GLOMAP tidak terdeteksi" }
           Write-Host "OK: glomap.exe berjalan dan dikompilasi dengan CUDA."
+
+          $colmapOut = & "$outDir\colmap.exe" help 2>&1
+          $colmapOut | Write-Host
+          if ($LASTEXITCODE -ne 0) { throw "colmap.exe gagal dijalankan (exit $LASTEXITCODE)" }
+          Write-Host "OK: colmap.exe berjalan."
 
       - name: Upload Windows Binary Artifact (.zip)
         uses: actions/upload-artifact@v4
