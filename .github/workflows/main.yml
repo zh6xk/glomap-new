@@ -198,7 +198,10 @@ jobs:
           git submodule update --init --recursive --depth 1
           if ($LASTEXITCODE -ne 0) { throw "update submodule Ceres gagal (exit $LASTEXITCODE)" }
 
-          $build = Join-Path $src "ceres-solver\build"
+          # Build dir HARUS di luar source tree: root Ceres berisi FILE "BUILD"
+          # (Bazel), dan karena NTFS case-insensitive, "ceres-solver\build"
+          # menunjuk ke file itu -> CMake gagal membuat CMakeFiles/pkgRedirects.
+          $build = Join-Path $src "ceres-build"
           cmake -S "$src\ceres-solver" -B $build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_INSTALL_PREFIX="$env:INSTALL_DIR" `
