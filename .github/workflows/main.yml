@@ -267,7 +267,35 @@ jobs:
             git clone https://github.com/colmap/glomap.git glomap
           }
           Set-Location glomap
-          git -c advice.detachedHead=false checkout -q $env:GLOMAP_REF
+          git -c advice.detachedHead=false checkout --force -q $env:GLOMAP_REF
+          if ($LASTEXITCODE -ne 0) { throw "checkout GLOMAP $($env:GLOMAP_REF) gagal (exit $LASTEXITCODE)" }
+
+          # Bug upstream GLOMAP (CI Windows mereka hanya menguji cudaEnabled=false):
+          # CMakeLists.txt root memanggil add_compile_options(/EHsc /wd4244 /wd4267 /wd4305 /MP)
+          # tanpa filter bahasa, sehingga flag MSVC berawalan "/" ikut dikirim mentah ke
+          # nvcc.exe saat membangun target .cu COLMAP (SiftGPU/MVS) dan memicu:
+          # "nvcc fatal : A single input file is required for a non-link phase".
+          $glomapCmake = Join-Path $PWD "CMakeLists.txt"
+          $cmakeRaw = Get-Content $glomapCmake -Raw
+          $cmakePatched = [regex]::Replace(
+            $cmakeRaw,
+            '(?m)^(\s*add_compile_options\()([^\r\n\)]+)(\)\s*)$',
+            {
+              param($m)
+              if ($m.Groups[2].Value -match '(^|\s)/') {
+                $opts = ($m.Groups[2].Value.Trim() -split '\s+' | ForEach-Object {
+                  '"$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:' + $_ + '>"'
+                }) -join ' '
+                $m.Groups[1].Value + $opts + $m.Groups[3].Value
+              } else {
+                $m.Value
+              }
+            }
+          )
+          if ($cmakePatched -eq $cmakeRaw) {
+            throw "Patch CMakeLists.txt GLOMAP tidak menemukan add_compile_options MSVC"
+          }
+          Set-Content -Path $glomapCmake -Value $cmakePatched -Encoding utf8 -NoNewline
 
           $build = Join-Path $src "glomap\build"
           # FETCH_COLMAP=ON (default): COLMAP dibangun di dalam build tree GLOMAP pada
