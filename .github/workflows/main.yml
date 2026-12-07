@@ -45,7 +45,10 @@ env:
 
 jobs:
   build-windows-cuda:
-    runs-on: windows-latest
+    # Sengaja BUKAN windows-latest: label itu sekarang windows-2025-vs2026
+    # (MSVC 19.5x), sedangkan nvcc CUDA 12.8 hanya menerima VS 2017-2022 dan
+    # gagal dengan "unsupported Microsoft Visual Studio version!".
+    runs-on: windows-2022
     timeout-minutes: 360
 
     steps:
