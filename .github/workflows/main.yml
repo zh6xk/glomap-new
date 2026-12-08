@@ -82,7 +82,7 @@ jobs:
         with:
           cuda: ${{ env.CUDA_VERSION }}
           method: 'network'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cusolver", "cusolver_dev", "cusparse", "cusparse_dev", "nvrtc", "nvrtc_dev", "visual_studio_integration"]'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "cusolver", "cusolver_dev", "cusparse", "cusparse_dev", "nvjitlink", "nvrtc", "nvrtc_dev", "visual_studio_integration"]'
 
       - name: Restore cache biner vcpkg
         id: cache-vcpkg
@@ -362,12 +362,105 @@ jobs:
           if (Test-Path $vcpkgBin) { Copy-Item -Path $vcpkgBin -Destination $outDir -Force }
 
           $cudaPatterns = @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll", "cusolver64_*.dll",
-                            "cusparse64_*.dll", "curand64_*.dll", "nvJitLink_*.dll")
+                            "cusolverMg64_*.dll", "cusparse64_*.dll", "curand64_*.dll", "nvJitLink_*.dll",
+                            "nvrtc64_*.dll", "nvrtc-builtins64_*.dll", "nvfatbin*.dll")
           foreach ($pat in $cudaPatterns) {
             Get-ChildItem -Path "$env:CUDA_PATH\bin" -Filter $pat -ErrorAction SilentlyContinue |
               Copy-Item -Destination $outDir -Force
           }
           Copy-Item -Path "$env:CUDSS_ROOT\bin\*.dll" -Destination $outDir -Force
+
+          # Sertakan runtime MSVC CRT & OpenMP (vcomp140.dll, msvcp140_2.dll, dll.)
+          # agar bundel tetap jalan di mesin tanpa VC++ Redistributable terbaru.
+          $vcRedistDirs = @()
+          if ($env:VCToolsRedistDir -and (Test-Path "$env:VCToolsRedistDir\x64")) {
+            $vcRedistDirs = @(Get-ChildItem "$env:VCToolsRedistDir\x64" -Directory -Filter "Microsoft.VC*" |
+              Where-Object { $_.Name -match '\.(CRT|OpenMP)$' } | ForEach-Object { $_.FullName })
+            foreach ($d in $vcRedistDirs) {
+              Copy-Item -Path "$d\*.dll" -Destination $outDir -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          # Verifikasi & lengkapi seluruh dependensi DLL transitif dengan dumpbin
+          # supaya tidak gagal saat runtime dengan 0xC0000135 (STATUS_DLL_NOT_FOUND).
+          $searchDirs = @("$env:CUDA_PATH\bin", "$env:CUDA_PATH\lib\x64", "$env:CUDSS_ROOT\bin",
+                          "$env:VCPKG_DIR\installed\x64-windows\bin", "$env:INSTALL_DIR\bin") + $vcRedistDirs |
+                        Where-Object { $_ -and (Test-Path $_) }
+          $cudaRedistManifest = $null
+          $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          Get-ChildItem $outDir | Where-Object { $_.Extension -in '.exe', '.dll' } | ForEach-Object {
+            if ($visited.Add($_.Name)) { $queue.Enqueue($_.FullName) }
+          }
+          $missing = [System.Collections.Generic.List[string]]::new()
+
+          while ($queue.Count -gt 0) {
+            $pe = $queue.Dequeue()
+            $peName = Split-Path $pe -Leaf
+            $dump = & dumpbin /nologo /dependents "$pe"
+            $inDeps = $false
+            foreach ($line in $dump) {
+              if ($line -match 'Image has the following dependencies:') { $inDeps = $true; continue }
+              if ($inDeps -and ($line -match 'Image has the following delay load dependencies:|^\s*Summary\b')) { break }
+              if ($inDeps -and ($line -match '^\s+([^\s]+\.dll)\s*$')) {
+                $dep = $Matches[1]
+                if ($dep -match '^(?i)(api-ms-win-|ext-ms-)') { continue }
+                $bundledPath = Join-Path $outDir $dep
+                if (Test-Path $bundledPath) {
+                  if ($visited.Add($dep)) { $queue.Enqueue($bundledPath) }
+                  continue
+                }
+                $foundSrc = $null
+                foreach ($sd in $searchDirs) {
+                  $cand = Join-Path $sd $dep
+                  if (Test-Path $cand) { $foundSrc = $cand; break }
+                }
+                if ($foundSrc) {
+                  Copy-Item $foundSrc -Destination $bundledPath -Force
+                  Write-Host "Auto-bundled DLL transitif: $dep (dibutuhkan oleh $peName)"
+                  if ($visited.Add($dep)) { $queue.Enqueue($bundledPath) }
+                  continue
+                }
+                if (Test-Path (Join-Path "$env:SystemRoot\System32" $dep)) { continue }
+
+                # Fallback unduh langsung dari redist NVIDIA bila ada DLL CUDA yang belum terpasang.
+                $redistKey = switch -Regex ($dep) {
+                  '^(?i)nvJitLink' { 'libnvjitlink'; break }
+                  '^(?i)nvfatbin'  { 'libnvfatbin'; break }
+                  '^(?i)nvrtc'     { 'cuda_nvrtc'; break }
+                  '^(?i)cusolver'  { 'libcusolver'; break }
+                  '^(?i)cusparse'  { 'libcusparse'; break }
+                  '^(?i)cublas'    { 'libcublas'; break }
+                  '^(?i)curand'    { 'libcurand'; break }
+                  '^(?i)cudart'    { 'cuda_cudart'; break }
+                  default          { $null }
+                }
+                if ($redistKey) {
+                  if (-not $cudaRedistManifest) {
+                    $cudaRedistManifest = Invoke-RestMethod -Uri "https://developer.download.nvidia.com/compute/cuda/redist/redistrib_$env:CUDA_VERSION.json"
+                  }
+                  $rel = $cudaRedistManifest.$redistKey."windows-x86_64".relative_path
+                  if ($rel) {
+                    $tmpZip = Join-Path $env:BUILD_ROOT "$redistKey.zip"
+                    $tmpDir = Join-Path $env:BUILD_ROOT "$redistKey-extract"
+                    Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/redist/$rel" -OutFile $tmpZip
+                    if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+                    Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force
+                    Get-ChildItem $tmpDir -Recurse -Filter "*.dll" | Copy-Item -Destination $outDir -Force
+                    if (Test-Path $bundledPath) {
+                      Write-Host "Downloaded CUDA redist DLL: $dep dari $redistKey (dibutuhkan oleh $peName)"
+                      if ($visited.Add($dep)) { $queue.Enqueue($bundledPath) }
+                      continue
+                    }
+                  }
+                }
+                $missing.Add("$dep (oleh $peName)")
+              }
+            }
+          }
+          if ($missing.Count -gt 0) {
+            throw "DLL dependensi hilang di release_bundle: $($missing -join ', ')"
+          }
 
           Write-Host "Isi folder release_bundle:"
           Get-ChildItem $outDir | Select-Object Name, Length
@@ -377,16 +470,24 @@ jobs:
         run: |
           $outDir = "$env:BUILD_ROOT\release_bundle"
           $env:PATH = "$outDir;$env:CUDA_PATH\bin;$env:CUDSS_ROOT\bin;$env:PATH"
-          $output = & "$outDir\glomap.exe" help 2>&1
-          $output | Write-Host
-          if ($LASTEXITCODE -ne 0) { throw "glomap.exe gagal dijalankan (exit $LASTEXITCODE)" }
+          $ErrorActionPreference = "Continue"
+          $rawGlomap = & "$outDir\glomap.exe" help 2>&1
+          $glomapExit = $LASTEXITCODE
+          $ErrorActionPreference = "Stop"
+          $output = ($rawGlomap | ForEach-Object { "$_" }) -join "`n"
+          Write-Host $output
+          if ($glomapExit -ne 0) { throw "glomap.exe gagal dijalankan (exit $glomapExit)" }
           if ($output -match "NOT compiled CUDA") { throw "glomap.exe tidak dikompilasi dengan CUDA" }
           if (-not ($output -match "compiled with CUDA")) { throw "Banner CUDA GLOMAP tidak terdeteksi" }
           Write-Host "OK: glomap.exe berjalan dan dikompilasi dengan CUDA."
 
-          $colmapOut = & "$outDir\colmap.exe" help 2>&1
-          $colmapOut | Write-Host
-          if ($LASTEXITCODE -ne 0) { throw "colmap.exe gagal dijalankan (exit $LASTEXITCODE)" }
+          $ErrorActionPreference = "Continue"
+          $rawColmap = & "$outDir\colmap.exe" help 2>&1
+          $colmapExit = $LASTEXITCODE
+          $ErrorActionPreference = "Stop"
+          $colmapOut = ($rawColmap | ForEach-Object { "$_" }) -join "`n"
+          Write-Host $colmapOut
+          if ($colmapExit -ne 0) { throw "colmap.exe gagal dijalankan (exit $colmapExit)" }
           Write-Host "OK: colmap.exe berjalan."
 
       - name: Upload Windows Binary Artifact (.zip)
@@ -400,7 +501,7 @@ jobs:
       # justru itu yang membuat iterasi berikutnya tidak perlu membangun ulang
       # 100+ port. Simpan eksplisit, dan lewati kalau cache-nya sudah persis ada.
       - name: Simpan cache biner vcpkg (walau job gagal)
-        if: always() && steps.cache-vcpkg.outputs.cache-hit != 'true'
+        if: failure() && steps.cache-vcpkg.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: D:\vcpkg-cache
